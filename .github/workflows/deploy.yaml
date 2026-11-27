@@ -1,0 +1,70 @@
+name: Build and Deploy to EKS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: flask-eks
+  CLUSTER_NAME: flask-eks-cluster
+  ROLE_ARN: arn:aws:iam::767397970072:role/flask-eks-github-actions
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          docker build -t $REGISTRY/$ECR_REPOSITORY:${{ github.sha }} ./app
+          docker push $REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Connect to the cluster
+        run: aws eks update-kubeconfig --name $CLUSTER_NAME --region $AWS_REGION
+
+      - name: Deploy with Helm
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          helm upgrade --install flask-app charts/flask-app \
+            -f charts/flask-app/values-eks.yaml \
+            --set image.repository=$REGISTRY/$ECR_REPOSITORY \
+            --set image.tag=${{ github.sha }} \
+            --wait --timeout 300s
+
+      - name: Smoke test
+        run: |
+          HOST=""
+          for i in $(seq 1 30); do
+            HOST=$(kubectl get svc flask-app -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$HOST" ] && break
+            sleep 10
+          done
+          echo "Load balancer: $HOST"
+          for i in $(seq 1 30); do
+            curl -sf http://$HOST/health && break
+            sleep 10
+          done
+          curl -sf http://$HOST
+          curl -sf http://$HOST/health
